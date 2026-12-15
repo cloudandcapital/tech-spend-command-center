@@ -525,6 +525,8 @@ def test_review_step_detects_mutation_after_introductory_language(
         "az vm deallocate --name example",
         "gcloud compute instances delete example",
         "kubectl apply -f deployment.yaml",
+        "kubectl -v=1 --context=example --namespace=sample patch deployment sample",
+        "kubectl -- scale deployment sample",
         "terraform destroy -auto-approve",
         "curl -X POST https://api.example.test/change",
         "http PUT https://api.example.test/change",

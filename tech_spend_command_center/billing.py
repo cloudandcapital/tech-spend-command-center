@@ -7,10 +7,10 @@ report policy is unchanged. Missing producers remain omitted, never zero/demo.
 from __future__ import annotations
 
 import hashlib
-import json
-import tempfile
+import zipfile
 from copy import deepcopy
 from decimal import Decimal, localcontext
+from io import BytesIO
 from pathlib import Path
 
 from ccac import validate_run_directory
@@ -39,7 +39,14 @@ def digest(text):
 
 
 def _read(path):
-    if path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
+    if isinstance(path, zipfile.Path):
+        # Only the in-process builder creates these uncompressed members.
+        size = path.root.getinfo(path.at).file_size
+    else:
+        if path.is_symlink():
+            raise TrustedReportError("Unsupported artifact path or size.")
+        size = path.stat().st_size
+    if size > 64 * 1024 * 1024:
         raise TrustedReportError("Unsupported artifact path or size.")
     text = path.read_text(encoding="utf-8")
     value = loads_exact(text)
@@ -264,7 +271,10 @@ def _manifest(documents, texts, *, generated_at, report_text=None):
 
 
 def validate_billing_run(directory):
-    directory = Path(directory).resolve()
+    return _validate_billing_run(Path(directory).resolve())
+
+
+def _validate_billing_run(directory):
     manifest, manifest_text = _read(directory / "manifest.json")
     _require_ccac(manifest, "billing manifest")
     if (
@@ -484,30 +494,31 @@ def run_billing_pipeline(payload):
     watchdog = analyze_daily_billing(source, generated_at=generated)
     documents = {"finops-lite": source, "finops-watchdog": watchdog}
     texts = {name: dumps_exact(document) for name, document in documents.items()}
-    with tempfile.TemporaryDirectory(prefix="cloud-cost-guard-") as temporary:
-        directory = Path(temporary)
-        for name, text in texts.items():
-            (directory / (name + ".json")).write_text(text, encoding="utf-8")
-        preliminary = dumps_exact(_manifest(documents, texts, generated_at=generated))
-        (directory / "source-manifest.json").write_text(preliminary, encoding="utf-8")
+    files = {name + ".json": text for name, text in texts.items()}
+    preliminary = dumps_exact(_manifest(documents, texts, generated_at=generated))
+    files["source-manifest.json"] = preliminary
+
+    # Give the released CCAC directory validator a read-only view of the exact
+    # UTF-8 artifacts. Never stage a bill in the host temporary directory.
+    with zipfile.ZipFile(BytesIO(), "w", compression=zipfile.ZIP_STORED) as archive:
+        for filename, text in files.items():
+            archive.writestr(filename, text)
+        directory = zipfile.Path(archive)
         report = build_billing_report(
             {name: directory / (name + ".json") for name in documents},
             generated_at=generated,
             manifest_sha256=digest(preliminary),
         )
         report_text = dumps_exact(report)
-        (directory / "report.json").write_text(report_text, encoding="utf-8")
         manifest = _manifest(
             documents, texts, generated_at=generated, report_text=report_text
         )
-        (directory / "manifest.json").write_text(
-            dumps_exact(manifest), encoding="utf-8"
-        )
-        validated_report, _ = validate_billing_run(directory)
-        presentation = project_billing_report(validated_report, documents)
-        files = {
-            path.name: path.read_text(encoding="utf-8") for path in directory.iterdir()
-        }
+        files["report.json"] = report_text
+        files["manifest.json"] = dumps_exact(manifest)
+        archive.writestr("report.json", report_text)
+        archive.writestr("manifest.json", files["manifest.json"])
+        validated_report, _ = _validate_billing_run(directory)
+    presentation = project_billing_report(validated_report, documents)
     return dict(
         contract=CONTRACT,
         validator="cloudandcapital-ccac/0.2.0",
@@ -520,12 +531,34 @@ def run_billing_pipeline(payload):
     )
 
 
-if __name__ == "__main__":
+def _main():
+    """Return results only over an explicit pipe inherited from the caller."""
+    import os
+    import stat
     import sys
 
-    # Standard input is data, never executable Python. Output contains no logs.
+    if len(sys.argv) != 3 or sys.argv[1] != "--result-fd":
+        return 2
     try:
-        print(dumps_exact(run_billing_pipeline(loads_exact(sys.stdin.read()))))
-    except (ValueError, KeyError, TypeError) as error:
-        print(json.dumps(dict(error=str(error))))
-        sys.exit(2)
+        fd = int(sys.argv[2])
+        if fd < 3:
+            return 2
+        channel = os.fstat(fd)
+        if not (stat.S_ISFIFO(channel.st_mode) or stat.S_ISSOCK(channel.st_mode)):
+            return 2
+        if any(os.path.samestat(channel, os.fstat(n)) for n in (1, 2)):
+            return 2
+        with os.fdopen(fd, "w", encoding="utf-8") as result:
+            try:
+                bundle = run_billing_pipeline(loads_exact(sys.stdin.read()))
+            except (ValueError, KeyError, TypeError) as error:
+                result.write(dumps_exact({"error": str(error)}))
+                return 2
+            result.write(dumps_exact(bundle))
+    except (OSError, ValueError, OverflowError):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -52,9 +52,7 @@ COMMAND_MUTATION_PATTERNS = (
         r"\bgcloud\s+(?:[a-z0-9_-]+\s+){0,5}(?:delete|update|create|start|stop)\b",
         re.I,
     ),
-    re.compile(
-        r"\bkubectl\s+(?:--?\S+\s+)*(?:apply|delete|patch|scale|replace)\b", re.I
-    ),
+    re.compile(r"\bkubectl\s+(?:-\S+\s+)*(?:apply|delete|patch|scale|replace)\b", re.I),
     re.compile(r"\bterraform\s+(?:apply|destroy)\b", re.I),
     re.compile(
         r"\bcurl\b[^\n]*(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b",
