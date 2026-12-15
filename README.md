@@ -161,6 +161,11 @@ demo-run/
 └── report.json
 ```
 
+The demo accepts only illustrative results with public fixture inputs. It checks
+each result before the next tool runs and checks the report mode before writing.
+On POSIX systems, the demo creates `report.json` with owner-only permissions.
+The file is plain JSON. Use only fictional data with this command.
+
 All demo data is explicitly illustrative. The deterministic defaults use a fixed run UUID and timestamp so identical tool versions produce identical artifacts. Override `--run-id` and `--generated-at` only when testing orchestration metadata.
 
 Run `techspend summarize demo-run` first for a read-only human-readable view.

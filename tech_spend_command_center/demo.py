@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .manifest import build_manifest
-from .trusted import TrustedReportError, build_trusted_report
+from .trusted import TrustedReportError, _load, build_trusted_report
 
 DEMO_RUN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 DEMO_GENERATED_AT = "2026-08-04T12:00:00Z"
@@ -39,6 +40,36 @@ def _default_run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(args), text=True, capture_output=True, check=False, timeout=60
     )
+
+
+def _check_demo_result(path: Path) -> None:
+    """Only public fixtures may enter the demo, even from a custom producer."""
+    result, _ = _load(path)
+    inputs = result.get("inputs")
+    if (
+        result.get("mode") != "illustrative"
+        or not isinstance(inputs, list)
+        or not inputs
+        or any(
+            not isinstance(source, dict)
+            or source.get("access") != "illustrative_fixture"
+            or source.get("data_classification") != "public_illustrative"
+            for source in inputs
+        )
+    ):
+        raise TrustedReportError(f"{path.name} requires public illustrative inputs")
+
+
+def _write_demo_report(path: Path, report: dict) -> None:
+    if report.get("mode") != "illustrative":
+        raise TrustedReportError("demo report must be illustrative")
+
+    def owner_only(name: str, flags: int) -> int:
+        return os.open(name, flags, 0o600)
+
+    with open(path, "x", encoding="utf-8", opener=owner_only) as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
 
 
 def run_demo_pipeline(
@@ -167,6 +198,7 @@ def run_demo_pipeline(
                 raise TrustedReportError(
                     f"{name} failed with exit {result.returncode}: {detail}"
                 )
+            _check_demo_result(Path(command[command.index("--output") + 1]))
         manifest_path = staging / "manifest.json"
         manifest = build_manifest(
             paths,
@@ -190,7 +222,7 @@ def run_demo_pipeline(
             )
         else:
             report = build_trusted_report(manifest_path, generated_at=generated_at)
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _write_demo_report(report_path, report)
         if contract_version == "1.1.0":
             manifest = build_manifest_1_1(
                 paths,
