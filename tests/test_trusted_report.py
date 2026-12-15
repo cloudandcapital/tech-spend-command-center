@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -1178,6 +1179,58 @@ def test_demo_pipeline_is_atomic_and_deterministic(tmp_path: Path):
         "saas-cost-analyzer.json",
     ]
     assert (first / "report.json").read_bytes() == (second / "report.json").read_bytes()
+    if os.name == "posix":
+        assert (first / "report.json").stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("contract", ["1.0.0", "1.1.0"])
+@pytest.mark.parametrize("change", ["mode", "access", "classification", "missing"])
+def test_demo_rejects_non_public_result_before_downstream_use(
+    tmp_path, contract, change
+):
+    calls = []
+
+    def runner(args):
+        calls.append(args[0])
+        output = Path(args[args.index("--output") + 1])
+        result = _result("finops-lite")
+        if change == "mode":
+            result["mode"] = "real"
+        elif change == "access":
+            result["inputs"][0]["access"] = "local_read_only"
+        elif change == "classification":
+            result["inputs"].append(
+                {
+                    "access": "illustrative_fixture",
+                    "data_classification": "customer_confidential",
+                }
+            )
+        else:
+            result.pop("inputs")
+        output.write_text(json.dumps(result), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    with pytest.raises(TrustedReportError, match="public illustrative inputs"):
+        run_demo_pipeline(
+            tmp_path / "demo",
+            contract_version=contract,
+            resolver=lambda name: name,
+            runner=runner,
+        )
+    assert calls == ["finops-lite"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_demo_checks_report_before_writing(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "tech_spend_command_center.demo.build_trusted_report",
+        lambda *args, **kwargs: {"mode": "real"},
+    )
+    with pytest.raises(TrustedReportError, match="demo report must be illustrative"):
+        run_demo_pipeline(
+            tmp_path / "demo", resolver=lambda name: name, runner=_fake_runner
+        )
+    assert not list(tmp_path.iterdir())
 
 
 def test_demo_pipeline_rejects_existing_target(tmp_path: Path):
