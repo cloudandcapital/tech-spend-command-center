@@ -1,6 +1,11 @@
 """Explicit partial reports preserve the complete pipeline's existing policy."""
 
 import hashlib
+import os
+import socket
+import subprocess
+import sys
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,11 +23,86 @@ IDENTITY = dict(
 
 
 @pytest.fixture
-def bundle():
+def payload():
     source = Path(__file__).resolve().parents[1] / "examples/billing-current.csv"
-    return run_billing_pipeline(
-        dict(**IDENTITY, current=[dict(name=source.name, text=source.read_text())])
+    return dict(**IDENTITY, current=[dict(name=source.name, text=source.read_text())])
+
+
+@pytest.fixture
+def bundle(payload):
+    return run_billing_pipeline(payload)
+
+
+def test_run_stays_in_memory_and_checks_full_manifest(payload, monkeypatch):
+    from tech_spend_command_center import billing
+
+    def forbid(*args, **kwargs):
+        pytest.fail("Billing must not write temporary artifacts")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", forbid)
+    monkeypatch.setattr(Path, "write_text", forbid)
+    calls = []
+
+    def check(directory):
+        calls.append(validate_run_directory(directory))
+        return calls[-1]
+
+    monkeypatch.setattr(billing, "validate_run_directory", check)
+    assert run_billing_pipeline(payload)["status"] == "partial"
+    assert calls == [[]]
+
+
+COMMAND = [sys.executable, "-m", "tech_spend_command_center.billing"]
+
+
+def test_command_without_channel_is_silent(payload):
+    result = subprocess.run(
+        COMMAND, input=dumps_exact(payload).encode(), capture_output=True
     )
+    assert result.returncode == 2
+    assert result.stdout == result.stderr == b""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX descriptors")
+def test_command_refuses_regular_file(payload, tmp_path):
+    with (tmp_path / "empty").open("wb") as target:
+        fd = target.fileno()
+        result = subprocess.run(
+            [*COMMAND, "--result-fd", str(fd)],
+            pass_fds=(fd,),
+            input=dumps_exact(payload).encode(),
+            capture_output=True,
+        )
+        assert result.returncode == 2
+        assert result.stdout == result.stderr == b""
+        assert target.tell() == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX descriptors")
+@pytest.mark.parametrize("valid", [True, False])
+def test_command_keeps_results_and_errors_off_console(payload, bundle, valid):
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        fd = writer.fileno()
+        with subprocess.Popen(
+            [*COMMAND, "--result-fd", str(fd)],
+            pass_fds=(fd,),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            writer.close()
+            process.stdin.write(dumps_exact(payload if valid else {}).encode())
+            process.stdin.close()
+            reader.settimeout(10)
+            with reader.makefile("rb") as stream:
+                output = loads_exact(stream.read())
+            assert process.wait(timeout=10) == (0 if valid else 2)
+            assert process.stdout.read() == process.stderr.read() == b""
+            if valid:
+                assert output == bundle
+            else:
+                assert set(output) == {"error"}
 
 
 def write(directory, bundle):
